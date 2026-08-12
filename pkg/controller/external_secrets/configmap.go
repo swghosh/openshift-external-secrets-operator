@@ -5,6 +5,7 @@ import (
 	"maps"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -49,15 +50,18 @@ func (r *Reconciler) ensureTrustedCABundleConfigMap(esc *operatorv1alpha1.Extern
 	configMapName := fmt.Sprintf("%s/%s", desiredConfigMap.GetNamespace(), desiredConfigMap.GetName())
 	r.log.V(4).Info("reconciling trusted CA bundle ConfigMap resource", "name", configMapName)
 
-	// Check if the ConfigMap already exists
+	// Check if the ConfigMap already exists in the API server
+	// We use the uncached client here because the cached client uses a label selector
+	// that filters out resources not explicitly managed (e.g. if a user removed the
+	// app=external-secrets label, the cached Exists would return false, leading to
+	// a Create conflict).
 	existingConfigMap := &corev1.ConfigMap{}
-	exist, err := r.Exists(r.ctx, client.ObjectKeyFromObject(desiredConfigMap), existingConfigMap)
+	err = r.UncachedClient.Get(r.ctx, client.ObjectKeyFromObject(desiredConfigMap), existingConfigMap)
 	if err != nil {
-		return common.FromClientError(err, "failed to check %s trusted CA bundle ConfigMap resource already exists", configMapName)
-	}
-
-	if !exist {
-		// Create the ConfigMap
+		if !errors.IsNotFound(err) {
+			return common.FromClientError(err, "failed to get %s trusted CA bundle ConfigMap resource", configMapName)
+		}
+		// Create the ConfigMap since it truly doesn't exist
 		if err := r.Create(r.ctx, desiredConfigMap); err != nil {
 			return common.FromClientError(err, "failed to create %s trusted CA bundle ConfigMap resource", configMapName)
 		}
@@ -68,12 +72,14 @@ func (r *Reconciler) ensureTrustedCABundleConfigMap(esc *operatorv1alpha1.Extern
 	// ConfigMap exists, ensure it has the correct labels and annotations.
 	// Do not update the data of the ConfigMap since it is managed by CNO.
 	// MergeFetchedAnnotations preserves external annotations (e.g., CNO's openshift.io/owning-component).
-	if exist && common.ObjectMetadataModified(desiredConfigMap, existingConfigMap, &resourceMetadata) {
+	if common.ObjectMetadataModified(desiredConfigMap, existingConfigMap, &resourceMetadata) {
 		r.log.V(1).Info("trusted CA bundle ConfigMap has been modified, updating to desired state", "name", configMapName)
 		// Preserve data from existing ConfigMap (managed by CNO)
 		desiredConfigMap.Data = existingConfigMap.Data
 		desiredConfigMap.BinaryData = existingConfigMap.BinaryData
 		common.RemoveObsoleteAnnotations(desiredConfigMap, resourceMetadata)
+		// Set the ResourceVersion from the existing ConfigMap for the update
+		desiredConfigMap.ResourceVersion = existingConfigMap.ResourceVersion
 		if err := r.UpdateWithRetry(r.ctx, desiredConfigMap); err != nil {
 			return common.FromClientError(err, "failed to update %s trusted CA bundle ConfigMap resource", configMapName)
 		}
