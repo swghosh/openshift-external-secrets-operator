@@ -310,12 +310,26 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// managedOrWatchedResources limits enqueues to operator-managed resources (app=external-secrets) and
 	// user referenced resources (like ConfigMaps) having the watch label (externalsecretsconfig.operator.openshift.io/watching)
 	// so unrelated resource changes do not trigger reconciliation.
-	managedOrWatchedResources := predicate.NewPredicateFuncs(func(object client.Object) bool {
-		if object.GetLabels() == nil {
+	managedOrWatchedResources := predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			return e.Object != nil && e.Object.GetLabels() != nil && hasManagedOrWatchLabel(e.Object.GetLabels())
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectOld != nil && e.ObjectOld.GetLabels() != nil && hasManagedOrWatchLabel(e.ObjectOld.GetLabels()) {
+				return true
+			}
+			if e.ObjectNew != nil && e.ObjectNew.GetLabels() != nil && hasManagedOrWatchLabel(e.ObjectNew.GetLabels()) {
+				return true
+			}
 			return false
-		}
-		return hasManagedOrWatchLabel(object.GetLabels())
-	})
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			return e.Object != nil && e.Object.GetLabels() != nil && hasManagedOrWatchLabel(e.Object.GetLabels())
+		},
+		GenericFunc: func(e event.GenericEvent) bool {
+			return e.Object != nil && e.Object.GetLabels() != nil && hasManagedOrWatchLabel(e.Object.GetLabels())
+		},
+	}
 
 	// Resources like Deployments are reconciled on spec generation or managed-label changes.
 	withIgnoreStatusUpdatePredicates := builder.WithPredicates(
