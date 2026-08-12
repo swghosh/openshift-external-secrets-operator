@@ -29,9 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/client-go/discovery"
@@ -39,7 +37,6 @@ import (
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
-	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -56,14 +53,6 @@ import (
 )
 
 var (
-	// requestEnqueueLabelKey is the label key name used for filtering reconcile
-	// events to include only the resources created by the controller.
-	requestEnqueueLabelKey = "app"
-
-	// requestEnqueueLabelValue is the label value used for filtering reconcile
-	// events to include only the resources created by the controller.
-	requestEnqueueLabelValue = "external-secrets"
-
 	// controllerManagedResources is the list of resources that the controller watches,
 	// and creates informers for.
 	controllerManagedResources = []client.Object{
@@ -125,14 +114,10 @@ func New(ctx context.Context, mgr ctrl.Manager) (*Reconciler, error) {
 		Scheme:                mgr.GetScheme(),
 		esm:                   new(operatorv1alpha1.ExternalSecretsManager),
 		optionalResourcesList: make(map[string]struct{}),
+		CtrlClient: &operatorclient.CtrlClientImpl{
+			Client: mgr.GetClient(),
+		},
 	}
-
-	// create a cached client for all the managed objects.
-	c, err := NewClient(mgr, r)
-	if err != nil {
-		return nil, err
-	}
-	r.CtrlClient = c
 
 	// create an uncached client for the objects not managed by
 	// the controller.
@@ -142,19 +127,15 @@ func New(ctx context.Context, mgr ctrl.Manager) (*Reconciler, error) {
 	}
 	r.UncachedClient = uc
 
-	return r, nil
-}
-
-// NewClient is for creating a cached client, where the required objects are cached and informer are set to
-// update the cache.
-func NewClient(m manager.Manager, r *Reconciler) (operatorclient.CtrlClient, error) {
-	c, err := BuildCustomClient(m, r)
+	exist, err := isCRDInstalled(mgr.GetConfig(), certificateCRDName, certificateCRDGroupVersion)
 	if err != nil {
-		return nil, fmt.Errorf("failed to build custom client: %w", err)
+		return nil, fmt.Errorf("failed to check %s/%s CRD is installed: %w", certificateCRDGroupVersion, certificateCRDName, err)
 	}
-	return &operatorclient.CtrlClientImpl{
-		Client: c,
-	}, nil
+	if exist {
+		r.optionalResourcesList[certificateCRDGKV] = struct{}{}
+	}
+
+	return r, nil
 }
 
 // NewUncachedClient is for creating an uncached client, and all the objects are read and written directly
@@ -169,86 +150,6 @@ func NewUncachedClient(m manager.Manager) (operatorclient.CtrlClient, error) {
 	}, nil
 }
 
-// BuildCustomClient creates a custom client with a custom cache of required objects.
-// The corresponding informers receive events for objects matching label criteria.
-func BuildCustomClient(mgr ctrl.Manager, r *Reconciler) (client.Client, error) {
-	managedResourceLabelReq, _ := labels.NewRequirement(requestEnqueueLabelKey, selection.Equals, []string{requestEnqueueLabelValue})
-	managedResourceLabelReqSelector := labels.NewSelector().Add(*managedResourceLabelReq)
-
-	objectList := make(map[client.Object]cache.ByObject)
-	for _, res := range controllerManagedResources {
-		objectList[res] = cache.ByObject{
-			Label: managedResourceLabelReqSelector,
-		}
-	}
-	ownObject := &operatorv1alpha1.ExternalSecretsConfig{}
-	objectList[ownObject] = cache.ByObject{}
-	esmObject := &operatorv1alpha1.ExternalSecretsManager{}
-	objectList[esmObject] = cache.ByObject{}
-
-	exist, err := isCRDInstalled(mgr.GetConfig(), certificateCRDName, certificateCRDGroupVersion)
-	if err != nil {
-		return nil, fmt.Errorf("failed to check %s/%s CRD is installed: %w", certificateCRDGroupVersion, certificateCRDName, err)
-	}
-	if exist {
-		r.optionalResourcesList[certificateCRDGKV] = struct{}{}
-		objectList[&certmanagerv1.Certificate{}] = cache.ByObject{
-			Label: managedResourceLabelReqSelector,
-		}
-	}
-
-	customCacheOpts := cache.Options{
-		HTTPClient:                  mgr.GetHTTPClient(),
-		Scheme:                      mgr.GetScheme(),
-		Mapper:                      mgr.GetRESTMapper(),
-		ByObject:                    objectList,
-		ReaderFailOnMissingInformer: true,
-	}
-	customCache, err := cache.New(mgr.GetConfig(), customCacheOpts)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build custom cache: %w", err)
-	}
-
-	for _, res := range controllerManagedResources {
-		if _, err = customCache.GetInformer(context.Background(), res); err != nil {
-			return nil, fmt.Errorf("failed to add informer for %s resource: %w", res.GetObjectKind().GroupVersionKind().String(), err)
-		}
-	}
-	if _, ok := r.optionalResourcesList[certificateCRDGKV]; ok {
-		_, err = customCache.GetInformer(context.Background(), &certmanagerv1.Certificate{})
-		if err != nil {
-			return nil, fmt.Errorf("failed to add informer for %s resource: %w", (&certmanagerv1.Certificate{}).GetObjectKind().GroupVersionKind().String(), err)
-		}
-	}
-	_, err = customCache.GetInformer(context.Background(), ownObject)
-	if err != nil {
-		return nil, fmt.Errorf("failed to add informer for %s resource: %w", ownObject.GetObjectKind().GroupVersionKind().String(), err)
-	}
-	_, err = customCache.GetInformer(context.Background(), esmObject)
-	if err != nil {
-		return nil, fmt.Errorf("failed to add informer for %s resource: %w", ownObject.GetObjectKind().GroupVersionKind().String(), err)
-	}
-
-	err = mgr.Add(customCache)
-	if err != nil {
-		return nil, err
-	}
-
-	customClient, err := client.New(mgr.GetConfig(), client.Options{
-		HTTPClient: mgr.GetHTTPClient(),
-		Scheme:     mgr.GetScheme(),
-		Mapper:     mgr.GetRESTMapper(),
-		Cache: &client.CacheOptions{
-			Reader: customCache,
-		},
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	return customClient, nil
-}
-
 // SetupWithManager is for creating a controller instance with predicates and event filters.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	mapFunc := func(ctx context.Context, obj client.Object) []reconcile.Request {
@@ -256,7 +157,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 		objLabels := obj.GetLabels()
 		if objLabels != nil {
-			if objLabels[requestEnqueueLabelKey] == requestEnqueueLabelValue {
+			if objLabels[common.RequestEnqueueLabelKey] == common.RequestEnqueueLabelValue {
 				return []reconcile.Request{
 					{
 						NamespacedName: types.NamespacedName{
@@ -272,7 +173,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 	// predicate function to ignore events for objects not managed by controller.
 	managedResources := predicate.NewPredicateFuncs(func(object client.Object) bool {
-		return object.GetLabels() != nil && object.GetLabels()[requestEnqueueLabelKey] == requestEnqueueLabelValue
+		return object.GetLabels() != nil && object.GetLabels()[common.RequestEnqueueLabelKey] == common.RequestEnqueueLabelValue
 	})
 	withIgnoreStatusUpdatePredicates := builder.WithPredicates(predicate.GenerationChangedPredicate{}, managedResources)
 	managedResourcePredicate := builder.WithPredicates(managedResources)

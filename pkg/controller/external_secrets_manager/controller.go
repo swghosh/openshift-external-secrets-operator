@@ -33,7 +33,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
-	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	"github.com/go-logr/logr"
@@ -72,18 +71,14 @@ type Reconciler struct {
 // New is for building the reconciler instance consumed by the Reconcile method.
 func New(ctx context.Context, mgr ctrl.Manager) *Reconciler {
 	return &Reconciler{
-		CtrlClient:    NewClient(mgr),
+		CtrlClient: &operatorclient.CtrlClientImpl{
+			Client: mgr.GetClient(),
+		},
 		Scheme:        mgr.GetScheme(),
 		ctx:           ctx,
 		eventRecorder: mgr.GetEventRecorderFor(ControllerName),
 		log:           ctrl.Log.WithName(ControllerName),
 		now:           &common.Now{},
-	}
-}
-
-func NewClient(m manager.Manager) operatorclient.CtrlClient {
-	return &operatorclient.CtrlClientImpl{
-		Client: m.GetClient(),
 	}
 }
 

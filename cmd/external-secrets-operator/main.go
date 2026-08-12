@@ -24,16 +24,21 @@ import (
 	"os"
 	"path/filepath"
 
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	crdv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/selection"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/klog/v2/textlogger"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -42,6 +47,7 @@ import (
 	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 
 	operatorv1alpha1 "github.com/openshift/external-secrets-operator/api/v1alpha1"
+	"github.com/openshift/external-secrets-operator/pkg/controller/common"
 	"github.com/openshift/external-secrets-operator/pkg/operator"
 	// +kubebuilder:scaffold:imports
 )
@@ -173,6 +179,31 @@ func main() {
 		metricsServerOptions.TLSOpts = metricsTLSOpts
 	}
 
+	managedResourceLabelReq, _ := labels.NewRequirement(common.RequestEnqueueLabelKey, selection.Equals, []string{common.RequestEnqueueLabelValue})
+	managedResourceLabelReqSelector := labels.NewSelector().Add(*managedResourceLabelReq)
+
+	crdResourceLabelReq, _ := labels.NewRequirement(common.RequestEnqueueCRDLabelKey, selection.Equals, []string{common.RequestEnqueueCRDLabelValue})
+	crdResourceLabelReqSelector := labels.NewSelector().Add(*crdResourceLabelReq)
+
+	cacheOptions := cache.Options{
+		ByObject: map[client.Object]cache.ByObject{
+			&rbacv1.ClusterRole{}:         {Label: managedResourceLabelReqSelector},
+			&rbacv1.ClusterRoleBinding{}:  {Label: managedResourceLabelReqSelector},
+			&appsv1.Deployment{}:          {Label: managedResourceLabelReqSelector},
+			&networkingv1.NetworkPolicy{}: {Label: managedResourceLabelReqSelector},
+			&rbacv1.Role{}:                {Label: managedResourceLabelReqSelector},
+			&rbacv1.RoleBinding{}:         {Label: managedResourceLabelReqSelector},
+			&corev1.Secret{}:              {Label: managedResourceLabelReqSelector},
+			&corev1.Service{}:             {Label: managedResourceLabelReqSelector},
+			&corev1.ServiceAccount{}:      {Label: managedResourceLabelReqSelector},
+			&admissionregistrationv1.ValidatingWebhookConfiguration{}: {Label: managedResourceLabelReqSelector},
+			&certmanagerv1.Certificate{}:                              {Label: managedResourceLabelReqSelector},
+			&crdv1.CustomResourceDefinition{}:                         {Label: crdResourceLabelReqSelector},
+			&operatorv1alpha1.ExternalSecretsConfig{}:                 {},
+			&operatorv1alpha1.ExternalSecretsManager{}:                {},
+		},
+	}
+
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                 scheme,
 		Metrics:                metricsServerOptions,
@@ -181,6 +212,7 @@ func main() {
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "de6a4747.externalsecretsoperator.operator.openshift.io",
 		Logger:                 ctrl.Log.WithName("operator-manager"),
+		Cache:                  cacheOptions,
 	})
 	if err != nil {
 		setupLog.Error(err, "failed to create controller manager")

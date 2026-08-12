@@ -27,6 +27,22 @@ const (
 
 	// ExternalSecretsOperatorCommonName is the name commonly used for labelling resources.
 	ExternalSecretsOperatorCommonName = "external-secrets-operator"
+
+	// RequestEnqueueLabelKey is the label key name used for filtering reconcile
+	// events to include only the resources created by the controller.
+	RequestEnqueueLabelKey = "app"
+
+	// RequestEnqueueLabelValue is the label value used for filtering reconcile
+	// events to include only the resources created by the controller.
+	RequestEnqueueLabelValue = "external-secrets"
+
+	// RequestEnqueueCRDLabelKey is the label key name used for filtering reconcile
+	// events to include only the resources created by the controller.
+	RequestEnqueueCRDLabelKey = "external-secrets.io/component"
+
+	// RequestEnqueueCRDLabelValue is the label value used for filtering reconcile
+	// events to include only the resources created by the controller.
+	RequestEnqueueCRDLabelValue = "controller"
 )
 
 var (

@@ -24,17 +24,13 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
-	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
-	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -48,14 +44,6 @@ import (
 const (
 	ControllerName = "crd-annotator"
 
-	// requestEnqueueLabelKey is the label key name used for filtering reconcile
-	// events to include only the resources created by the controller.
-	requestEnqueueLabelKey = "external-secrets.io/component"
-
-	// requestEnqueueLabelValue is the label value used for filtering reconcile
-	// events to include only the resources created by the controller.
-	requestEnqueueLabelValue = "controller"
-
 	// reconcileObjectIdentifier is for identifying the object for which reconcile event
 	// is received, based on which a specific action will be taken.
 	reconcileObjectIdentifier = "external-secrets-obj"
@@ -68,77 +56,16 @@ type Reconciler struct {
 	log logr.Logger
 }
 
-func NewClient(m manager.Manager) (operatorclient.CtrlClient, error) {
-	c, err := BuildCustomClient(m)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build custom client: %w", err)
-	}
-	return &operatorclient.CtrlClientImpl{
-		Client: c,
-	}, nil
-}
-
 // New is for building the reconciler instance consumed by the Reconcile method.
 func New(mgr ctrl.Manager) (*Reconciler, error) {
 	r := &Reconciler{
 		ctx: context.Background(),
 		log: ctrl.Log.WithName(ControllerName),
 	}
-	c, err := NewClient(mgr)
-	if err != nil {
-		return nil, err
+	r.CtrlClient = &operatorclient.CtrlClientImpl{
+		Client: mgr.GetClient(),
 	}
-	r.CtrlClient = c
 	return r, nil
-}
-
-// BuildCustomClient creates a custom client with a custom cache of required objects.
-// The corresponding informers receive events for objects matching label criteria.
-func BuildCustomClient(mgr ctrl.Manager) (client.Client, error) {
-	managedResourceLabelReq, _ := labels.NewRequirement(requestEnqueueLabelKey, selection.Equals, []string{requestEnqueueLabelValue})
-	managedResourceLabelReqSelector := labels.NewSelector().Add(*managedResourceLabelReq)
-
-	customCacheOpts := cache.Options{
-		HTTPClient: mgr.GetHTTPClient(),
-		Scheme:     mgr.GetScheme(),
-		Mapper:     mgr.GetRESTMapper(),
-		ByObject: map[client.Object]cache.ByObject{
-			&crdv1.CustomResourceDefinition{}: {
-				Label: managedResourceLabelReqSelector,
-			},
-			&operatorv1alpha1.ExternalSecretsConfig{}: {},
-		},
-		ReaderFailOnMissingInformer: true,
-	}
-	customCache, err := cache.New(mgr.GetConfig(), customCacheOpts)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build custom cache: %w", err)
-	}
-	if _, err = customCache.GetInformer(context.Background(), &crdv1.CustomResourceDefinition{}); err != nil {
-		return nil, err
-	}
-	if _, err = customCache.GetInformer(context.Background(), &operatorv1alpha1.ExternalSecretsConfig{}); err != nil {
-		return nil, err
-	}
-
-	err = mgr.Add(customCache)
-	if err != nil {
-		return nil, err
-	}
-
-	customClient, err := client.New(mgr.GetConfig(), client.Options{
-		HTTPClient: mgr.GetHTTPClient(),
-		Scheme:     mgr.GetScheme(),
-		Mapper:     mgr.GetRESTMapper(),
-		Cache: &client.CacheOptions{
-			Reader: customCache,
-		},
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	return customClient, nil
 }
 
 // SetupWithManager is for creating a controller instance with predicates and event filters.
@@ -149,7 +76,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		var objName string
 		objLabels := obj.GetLabels()
 		if objLabels != nil {
-			if objLabels[requestEnqueueLabelKey] == requestEnqueueLabelValue {
+			if objLabels[common.RequestEnqueueCRDLabelKey] == common.RequestEnqueueCRDLabelValue {
 				objName = obj.GetName()
 			}
 		}
@@ -172,7 +99,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 	// predicate function to ignore events for objects not managed by controller.
 	managedResources := predicate.NewPredicateFuncs(func(object client.Object) bool {
-		return object.GetLabels() != nil && object.GetLabels()[requestEnqueueLabelKey] == requestEnqueueLabelValue
+		return object.GetLabels() != nil && object.GetLabels()[common.RequestEnqueueCRDLabelKey] == common.RequestEnqueueCRDLabelValue
 	})
 	managedResourcePredicate := builder.WithPredicates(managedResources, predicate.AnnotationChangedPredicate{})
 
@@ -258,7 +185,7 @@ func (r *Reconciler) updateAnnotations(crd *crdv1.CustomResourceDefinition) erro
 func (r *Reconciler) updateAnnotationsInAllCRDs() error {
 	managedCRDList := &crdv1.CustomResourceDefinitionList{}
 	crdLabelFilter := map[string]string{
-		requestEnqueueLabelKey: requestEnqueueLabelValue,
+		common.RequestEnqueueCRDLabelKey: common.RequestEnqueueCRDLabelValue,
 	}
 	if err := r.List(r.ctx, managedCRDList, client.MatchingLabels(crdLabelFilter)); err != nil {
 		return fmt.Errorf("failed to list managed CRD resources: %w", err)
